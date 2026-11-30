@@ -1,0 +1,41 @@
+[project]
+name = "comcon-node"
+version = "2.3.82"
+description = "Run and watch your ComfyUI from the Comcon web dashboard and your phone."
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "websocket-client>=1.6.0",
+    "send2trash>=1.8.2",
+]
+
+[project.optional-dependencies]
+full = [
+    "httpx>=0.25.0",
+]
+
+[project.urls]
+Repository = "https://github.com/comcon-app/comcon-node"
+Homepage = "https://comcon.run"
+Documentation = "https://comcon.run/docs"
+
+[tool.comfy]
+PublisherId = "comcon"
+DisplayName = "Comcon"
+Icon = "https://comcon.run/favicon.svg"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+# importlib mode avoids pytest trying to reconstruct 'comcon-node' as a
+# Python package name (hyphen is invalid); conftest.py registers comcon_node
+# in sys.modules using spec_from_file_location instead.
+addopts = "-v --tb=short --import-mode=importlib"
+
+# `comfy node validate` / `publish` run ruff (exec/eval/";") over the folder; tests/
+# never ship (.comfyignore) and exec source slices on purpose.
+[tool.ruff]
+extend-exclude = ["tests"]

@@ -1,0 +1,15 @@
+# Files left out of the Comfy Registry zip (`comfy node publish` packs the
+# git-tracked files minus these). They stay in the GitHub repository.
+tests/
+.github/
+.gitattributes
+.gitignore
+.comfyignore
+SECURITY.md
+# ComfyUI-Manager and comfy-cli install requirements.txt themselves; the
+# helper scripts are for git-clone installs.
+scripts/install.bat
+scripts/install.sh
+scripts/install-mac.command
+# Page screenshots for README.md
+assets/

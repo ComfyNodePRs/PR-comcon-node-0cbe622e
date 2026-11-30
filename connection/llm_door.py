@@ -1,0 +1,623 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Comcon contributors
+"""Comcon node-side LLM_REQUEST door -- the local-LLM LAN forwarder.
+
+The backend shim (`backend/core/comi_llm_tunnel.py`) wraps an OpenAI-shaped
+chat-completions call into an `LLM_REQUEST` WS frame and awaits the standard
+`{status, headers, body(base64)}` tunnel reply. This module is the node-side
+door that RECEIVES that forward and dials the user's LOCAL LLM (LM Studio,
+vLLM, an authed Ollama proxy) -- the piece the backend cannot reach because the
+user's model lives on their own LAN behind their own NAT.
+
+This is a SIBLING of `tunnel.py`'s ComfyUI forwarder, not a modification of it.
+`make_http_request` / `is_path_allowed` / the `_HTTP_TUNNEL_POOL` are not
+touched by it -- the ComfyUI HTTP tunnel path is separate.
+
+SECURITY POSTURE:
+
+  * Redirects OFF, no urllib fallback. The backend contract declares
+    `follow_redirects=False`; a captured LLM endpoint that 302-bounces to
+    `169.254.169.254` (cloud metadata) must NOT be chased. `urllib.request.
+    urlopen` follows redirects by default (fail-open), so this door NEVER uses
+    the urllib fallback -- if httpx is unavailable the request FAILS (502-shaped)
+    rather than silently dropping to a redirect-following opener. A 3xx from the
+    endpoint is returned AS-IS; the node never dials the `Location`.
+
+  * Host pinned + exact-match path. The forward goes ONLY to the config-pinned
+    base URL (llm_host/llm_port delivered by COMI_LLM_CONFIG, else
+    `LOCAL_LLM_BASE_URL`), never to a host/scheme from the request frame. The path must be
+    EXACTLY one of `LLM_ALLOWED_PATHS` (string equality -- kills suffixes, query,
+    fragment, backslash, CRLF, `//host`, `http://host`, `@host` userinfo). The
+    URL is composed by PLAIN CONCAT onto the base only -- never `urljoin`, never an
+    httpx `base_url` client with a client-supplied reference.
+
+  * Inbound-credential strip + config-sourced key. The inbound frame headers are
+    IGNORED entirely (the backend's `authorization`, cookies, and X-Forwarded-*
+    client-IP metadata never reach a user-configurable LAN host). A fresh minimal
+    header set is built; an OPTIONAL LLM API key is sourced from NODE CONFIG
+    (`LOCAL_LLM_API_KEY`), never from the frame, and is sent only to the host of
+    `LOCAL_LLM_BASE_URL` in the same config (default 127.0.0.1:1234), never to a
+    host the backend delivered, so an authed LAN LLM still works.
+
+  * Guarded reply. `stream: true` requests are rejected (400-shaped) -- an SSE
+    chunked body would break the backend `_unwrap`'s `json.loads`. The reply body
+    is size-capped (> ~8 MB → 502-shaped) so an unbounded body cannot tear the
+    control WS. `content-encoding` / `content-length` / `transfer-encoding` are
+    stripped from the reply headers (httpx auto-decompresses the body, so those
+    would misdescribe it).
+
+  * Real total deadline. httpx's timeout is per-operation, not total wall-clock;
+    a trickling LLM (LM Studio does long silent prefill) could pin a thread for
+    minutes. The dial runs on an inner thread bounded by a TOTAL wall-clock
+    deadline measured from FRAME RECEIPT (passed in by the dispatcher). On
+    deadline-exceeded → 504-shaped + logged reason; the dedicated small pool in
+    `messages.py` bounds blast radius as a backstop.
+
+  * Cancel. The backend sends `LLM_CANCEL {cmd_id, request_id}` when nobody
+    waits for a request any more. The
+    door then SHUTS the dial's socket (`socket.shutdown`): the local model sees
+    the client disconnect and stops generating (LM Studio: "Client
+    disconnected. Stopping generation") instead of finishing a reply nobody
+    reads. The socket is
+    recorded by a tracking wrapper around httpcore's network backend; without
+    it (an httpx too old to expose the pool) a cancel still releases the
+    waiter at once, logged, but cannot stop the model.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import socket
+import threading
+import time
+import urllib.parse
+
+from ..core.state import diag
+from ..core.backends import get_httpx_module, HTTP_BACKEND
+from ..core.config import load_config
+from .protocol import LLM_CANCEL_OUTCOMES
+
+
+__all__ = [
+    "LLM_ALLOWED_PATHS",
+    "LLM_ALLOWED_METHODS",
+    "LLM_TOTAL_DEADLINE_S",
+    "LLM_MAX_REPLY_BYTES",
+    "DEFAULT_LLM_BASE_URL",
+    "is_llm_path_allowed",
+    "is_llm_method_allowed",
+    "make_llm_request",
+    "begin_llm_request",
+    "end_llm_request",
+    "cancel_llm_request",
+    "CANCEL_OUTCOME_CANCELLED",
+    "CANCEL_OUTCOME_UNKNOWN",
+]
+
+
+# ---------------------------------------------------------------------------
+# Policy constants
+# ---------------------------------------------------------------------------
+
+# EXACT-match path allowlist. String equality against these three literals is the
+# entire path policy: it inherently requires a leading "/" and rejects any suffix
+# (`…completionsX`), query (`?`), fragment (`#`), backslash, CRLF, `//evil/…`,
+# `http://evil/…`, and `/v1/chat/completions/../x`.
+LLM_ALLOWED_PATHS = frozenset({
+    "/v1/chat/completions",
+    "/v1/models",
+    "/v1/completions",
+})
+
+# EXACT-match method allowlist. The backend contract only ever sends POST (chat /
+# completions) or GET (/v1/models); anything else on the frame is rejected
+# (405-shaped) so a malformed/hostile frame can't smuggle a PUT/DELETE/CONNECT
+# or an arbitrary verb string to the pinned LAN host.
+LLM_ALLOWED_METHODS = frozenset({"GET", "POST"})
+
+# Config default -- LM Studio on localhost. User-overridable for a LAN LLM
+# (config key LOCAL_LLM_BASE_URL). No auto-discovery.
+DEFAULT_LLM_BASE_URL = "http://127.0.0.1:1234"
+
+# Total wall-clock deadline for a single forward, measured from FRAME RECEIPT.
+# Strictly < the backend's 90s LLM_TUNNEL_TIMEOUT so a timeout surfaces here as a
+# clean 504 rather than an ambiguous backend await-timeout.
+LLM_TOTAL_DEADLINE_S = 85.0
+
+# Reply body cap. A chat completion is normally a few KB; 8 MB is generous. A
+# larger body (compromised/hostile endpoint) is refused so it cannot tear the
+# control WS by overflowing a single frame.
+LLM_MAX_REPLY_BYTES = 8 * 1024 * 1024
+
+# Reply headers that would MISDESCRIBE the body after httpx auto-decompresses it.
+_STRIP_REPLY_HEADERS = frozenset({
+    "content-encoding",
+    "content-length",
+    "transfer-encoding",
+})
+
+
+# ---------------------------------------------------------------------------
+# Path policy
+# ---------------------------------------------------------------------------
+
+def is_llm_path_allowed(path) -> bool:
+    """Return True only if `path` is EXACTLY one of the allowlisted LLM paths.
+
+    This is deliberately string equality, not a prefix/regex match: a prefix
+    match would admit `…completionsX`, a query string, a fragment, or a
+    `/../` traversal. Non-str input is rejected.
+    """
+    return isinstance(path, str) and path in LLM_ALLOWED_PATHS
+
+
+def is_llm_method_allowed(method) -> bool:
+    """Return True only if `method` is EXACTLY GET or POST (case-sensitive).
+
+    Case-sensitive exact match mirrors the path policy: the backend always sends
+    canonical uppercase verbs, so a non-canonical or unexpected method is a
+    malformed/hostile frame and is refused. Non-str input is rejected.
+    """
+    return isinstance(method, str) and method in LLM_ALLOWED_METHODS
+
+
+# ---------------------------------------------------------------------------
+# Config accessors -- the node config is the single master for the LLM base URL
+# and the optional API key (SSOT; no backend state).
+# ---------------------------------------------------------------------------
+
+def _resolve_llm_base_url():
+    """Return the pinned LLM base URL (trailing slash stripped), or None.
+
+    Prefers the delivered config (llm_host/llm_port from COMI_LLM_CONFIG
+    frame) over the static LOCAL_LLM_BASE_URL default, so the user's saved
+    preference drives the dial address. The scheme is validated to be http/https
+    with a non-empty netloc at read time; an invalid value returns None so the
+    caller fails closed (502-shaped) rather than dialing something malformed.
+    """
+    cfg = load_config()
+    llm_host = cfg.get("llm_host")
+    llm_port = cfg.get("llm_port")
+    if isinstance(llm_host, str) and llm_host.strip() and llm_port is not None:
+        try:
+            port = int(llm_port)
+        except (TypeError, ValueError):
+            port = None
+        if port and 1 <= port <= 65535:
+            raw = "http://%s:%d" % (llm_host.strip(), port)
+        else:
+            raw = None
+    else:
+        raw = cfg.get("LOCAL_LLM_BASE_URL")
+        if not isinstance(raw, str) or not raw.strip():
+            raw = DEFAULT_LLM_BASE_URL
+    if raw is None:
+        return None
+    raw = raw.strip()
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        diag.error(
+            "[Comcon] LLM base URL invalid (scheme must be http/https, "
+            "netloc required): %r", raw,
+        )
+        return None
+    return raw.rstrip("/")
+
+
+def _resolve_llm_api_key():
+    """Return the optional LLM API key from NODE CONFIG, or None.
+
+    Sourced from config (LOCAL_LLM_API_KEY) -- NEVER from the inbound frame -- so
+    an authed LAN LLM (vLLM `--api-key`, an authed Ollama proxy) still works
+    without the backend ever being able to inject a credential the operator did
+    not configure.
+    """
+    cfg = load_config()
+    key = cfg.get("LOCAL_LLM_API_KEY")
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    return None
+
+
+def _key_host_allowed(base_url) -> bool:
+    """True only when the dial target is the host the user set on this machine.
+
+    The dial address may come from the backend (COMI_LLM_CONFIG), so the key
+    goes only to the scheme + host + port of LOCAL_LLM_BASE_URL in the local
+    config, or of DEFAULT_LLM_BASE_URL when the user set none.
+    """
+    raw = load_config().get("LOCAL_LLM_BASE_URL")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = DEFAULT_LLM_BASE_URL
+    want = urllib.parse.urlsplit(raw.strip())
+    got = urllib.parse.urlsplit(base_url or "")
+    return (want.scheme, want.netloc.lower()) == (got.scheme, got.netloc.lower())
+
+
+def _build_forward_headers(base_url=None) -> dict:
+    """Build a FRESH minimal header set for the forward.
+
+    Inbound frame headers are intentionally NOT copied -- that strips the
+    backend's `authorization`, cookies, and X-Forwarded-* client-IP metadata by
+    construction (a user-configurable LAN host must never see them). The only
+    credential added is the config-sourced LLM key, and only for the host the
+    user set (_key_host_allowed).
+    """
+    headers = {"content-type": "application/json", "accept": "application/json"}
+    key = _resolve_llm_api_key()
+    if key:
+        if _key_host_allowed(base_url):
+            headers["authorization"] = "Bearer %s" % key
+        else:
+            diag.warning(
+                "[Comcon] LLM door: LOCAL_LLM_API_KEY not sent; %s is not the "
+                "LOCAL_LLM_BASE_URL set in this machine's config", base_url,
+            )
+    return headers
+
+
+# ---------------------------------------------------------------------------
+# Reply shaping
+# ---------------------------------------------------------------------------
+
+def _shaped(status: int, detail: str) -> dict:
+    """Build a `{status, headers, body(base64)}` reply carrying a JSON detail.
+
+    Identical shape to make_http_request so the backend `_unwrap` reads it
+    unchanged. The dispatcher wraps this into an HTTP_RESPONSE frame that echoes
+    the request_id.
+    """
+    body = json.dumps({"detail": detail}).encode("utf-8")
+    return {
+        "status": status,
+        "headers": {"content-type": "application/json"},
+        "body": base64.b64encode(body).decode("ascii"),
+    }
+
+
+def _sanitize_reply_headers(resp_headers) -> dict:
+    """Drop hop-by-hop / body-descriptor headers that would misdescribe the
+    already-decompressed body (content-encoding/length, transfer-encoding)."""
+    return {
+        k: v for k, v in dict(resp_headers).items()
+        if k.lower() not in _STRIP_REPLY_HEADERS
+    }
+
+
+def _body_requests_stream(body_bytes: bytes) -> bool:
+    """True if the request body asks the model to stream (SSE) its response.
+
+    A streamed reply is a chunked SSE body that would break the backend
+    `_unwrap`'s single `json.loads`; such requests are rejected before any dial.
+    A non-JSON or bodyless request (e.g. GET /v1/models) is not a stream.
+    """
+    if not body_bytes:
+        return False
+    try:
+        parsed = json.loads(body_bytes)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(parsed, dict) and bool(parsed.get("stream"))
+
+
+# ---------------------------------------------------------------------------
+# In-flight registry + cancel
+# ---------------------------------------------------------------------------
+
+# The outcomes LLM_CANCEL_ACK reports (catalog master: protocol.LLM_CANCEL_OUTCOMES).
+CANCEL_OUTCOME_CANCELLED = LLM_CANCEL_OUTCOMES[0]   # "cancelled": was in flight, aborted
+CANCEL_OUTCOME_UNKNOWN = LLM_CANCEL_OUTCOMES[1]     # "unknown": not in flight (done / never seen)
+
+
+def _shutdown_socket(sock) -> None:
+    """Shut a dial socket both ways so the peer sees the disconnect now (a
+    plain close() from another thread may not interrupt a blocked recv)."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError as exc:
+        # Already closed / never connected: nothing left to stop.
+        diag.debug("[Comcon] LLM door cancel: socket already closed (%s)", exc)
+
+
+class _Inflight:
+    """One forward's cancel state: the sockets its dial opened, whether the
+    backend cancelled it, and the event the waiter blocks on."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.cancelled = threading.Event()
+        self.finished = threading.Event()
+        self._sockets: list = []
+
+    def add_socket(self, sock) -> None:
+        with self._lock:
+            self._sockets.append(sock)
+            late = self.cancelled.is_set()
+        if late:  # cancelled while the dial was connecting
+            _shutdown_socket(sock)
+
+    def cancel(self) -> int:
+        with self._lock:
+            self.cancelled.set()
+            socks = list(self._sockets)
+        for sock in socks:
+            _shutdown_socket(sock)
+        self.finished.set()
+        return len(socks)
+
+
+_INFLIGHT: "dict[str, _Inflight]" = {}
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def begin_llm_request(request_id) -> "_Inflight | None":
+    """Register `request_id` as in flight. The dispatcher calls this on the
+    READ thread before the pool picks the forward up, so an LLM_CANCEL that
+    arrives right behind its LLM_REQUEST always finds it. Idempotent."""
+    if not isinstance(request_id, str) or not request_id:
+        return None
+    with _INFLIGHT_LOCK:
+        inflight = _INFLIGHT.get(request_id)
+        if inflight is None:
+            inflight = _INFLIGHT[request_id] = _Inflight()
+        return inflight
+
+
+def end_llm_request(request_id) -> None:
+    """Forget `request_id` (its reply is built). Idempotent."""
+    if isinstance(request_id, str) and request_id:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.pop(request_id, None)
+
+
+def cancel_llm_request(request_id) -> str:
+    """LLM_CANCEL: abort the in-flight forward `request_id` -- shut its dial
+    socket (the local model stops generating) and release its waiter at once.
+    Returns CANCEL_OUTCOME_CANCELLED, or CANCEL_OUTCOME_UNKNOWN when nothing
+    with that id is in flight (already answered, or never seen): a no-op the
+    caller logs."""
+    with _INFLIGHT_LOCK:
+        inflight = _INFLIGHT.get(request_id) if isinstance(request_id, str) else None
+    if inflight is None:
+        return CANCEL_OUTCOME_UNKNOWN
+    shut = inflight.cancel()
+    diag.info("[Comcon] LLM door: request %s cancelled by the backend (%d socket(s) shut)",
+              request_id, shut)
+    return CANCEL_OUTCOME_CANCELLED
+
+
+class _TrackingBackend:
+    """httpcore network backend wrapper: records every socket the dial opens on
+    its `_Inflight`, so a cancel can shut it. Everything else is the inner
+    backend's, unchanged."""
+
+    def __init__(self, inner, inflight: _Inflight) -> None:
+        self._inner = inner
+        self._inflight = inflight
+
+    def _track(self, stream):
+        try:
+            sock = stream.get_extra_info("socket")
+        except Exception as exc:
+            diag.warning("[Comcon] LLM door: dial socket not readable for cancel (%s)", exc)
+            sock = None
+        if sock is not None:
+            self._inflight.add_socket(sock)
+        return stream
+
+    def connect_tcp(self, *args, **kwargs):
+        return self._track(self._inner.connect_tcp(*args, **kwargs))
+
+    def connect_unix_socket(self, *args, **kwargs):
+        return self._track(self._inner.connect_unix_socket(*args, **kwargs))
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _tracking_transport(httpx_mod, inflight: _Inflight):
+    """An httpx transport whose sockets land on `inflight`, or None when this
+    httpx does not expose its httpcore pool (logged: a cancel then releases the
+    waiter but cannot stop the model)."""
+    try:
+        transport = httpx_mod.HTTPTransport()
+        pool = getattr(transport, "_pool", None)
+        inner = getattr(pool, "_network_backend", None)
+        if inner is None:
+            raise AttributeError("httpcore pool exposes no _network_backend")
+        pool._network_backend = _TrackingBackend(inner, inflight)
+        return transport
+    except Exception as exc:
+        diag.warning("[Comcon] LLM door: socket tracking unavailable (%s); an LLM_CANCEL "
+                     "will release the request but cannot stop the local model", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# The forwarder
+# ---------------------------------------------------------------------------
+
+def make_llm_request(method: str, path: str, headers: dict, body_b64: str,
+                     *, deadline: "float | None" = None,
+                     request_id: "str | None" = None) -> dict:
+    """Forward an LLM_REQUEST to the pinned LOCAL LLM and return a
+    `{status, headers, body(base64)}` reply dict (never raises).
+
+    `deadline` is a `time.monotonic()` wall-clock instant measured from FRAME
+    RECEIPT by the dispatcher; when omitted it defaults to now + the total
+    deadline (used by direct/test callers). All failure modes return a shaped
+    reply so the dispatcher always has a status/headers/body to echo back with
+    the request_id. `request_id` makes the forward cancellable by LLM_CANCEL
+    (a cancelled forward returns 499-shaped at once).
+    """
+    inflight = begin_llm_request(request_id) or _Inflight()
+    try:
+        return _make_llm_request(method, path, headers, body_b64, deadline, inflight)
+    finally:
+        end_llm_request(request_id)
+
+
+def _cancelled_reply() -> dict:
+    return _shaped(499, "LLM request cancelled by the backend")
+
+
+def _make_llm_request(method, path, headers, body_b64, deadline, inflight: _Inflight) -> dict:
+    _entry_monotonic = time.monotonic()
+    if deadline is None:
+        deadline = _entry_monotonic + LLM_TOTAL_DEADLINE_S
+
+    # --- exact-match path pin (defense-in-depth; the dispatcher checks first) ---
+    if not is_llm_path_allowed(path):
+        diag.warning("[Comcon] LLM door refusing disallowed path: %r", path)
+        return _shaped(403, "Path not allowed")
+
+    # --- exact-match method pin (F-4; defense-in-depth, dispatcher checks first) ---
+    if not is_llm_method_allowed(method):
+        diag.warning("[Comcon] LLM door refusing disallowed method: %r", method)
+        return _shaped(405, "Method not allowed")
+
+    # --- httpx REQUIRED; no urllib fallback (urllib follows redirects) ---
+    _httpx = get_httpx_module()
+    if HTTP_BACKEND != "httpx" or _httpx is None:
+        diag.warning(
+            "[Comcon] LLM door: httpx unavailable -- refusing (no urllib "
+            "fallback: urllib follows redirects, an SSRF fail-open)."
+        )
+        return _shaped(502, "httpx backend required for the LLM door")
+
+    base_url = _resolve_llm_base_url()
+    if base_url is None:
+        return _shaped(502, "LOCAL_LLM_BASE_URL is not a valid http/https URL")
+
+    # PLAIN CONCAT only -- never urljoin / never a client base_url. `path` is one
+    # of the exact-match literals (leading "/"), base has no trailing slash.
+    url = base_url + path
+
+    # F-1: decode INSIDE a guard. A malformed/incorrectly-padded body_b64 (or a
+    # non-str) makes base64.b64decode raise binascii.Error (a ValueError) /
+    # TypeError. Left unguarded that raise unwinds into the dispatcher's
+    # _forward_llm except, which logs but sends NO frame -- the one reply shape
+    # that never echoes request_id, so the backend future burns its full 90s.
+    # A 400-shaped reply keeps every failure mode echo-able by the dispatcher.
+    if body_b64:
+        try:
+            body_bytes = base64.b64decode(body_b64)
+        except (ValueError, TypeError) as exc:
+            diag.warning("[Comcon] LLM door: malformed base64 body for %s: %s", path, exc)
+            return _shaped(400, "malformed base64 request body")
+    else:
+        body_bytes = b""
+
+    # --- reject stream:true BEFORE dialing ---
+    if _body_requests_stream(body_bytes):
+        diag.warning(
+            "[Comcon] LLM door refusing stream:true request to %s "
+            "(SSE body breaks the tunnel unwrap).", path,
+        )
+        return _shaped(400, "streaming responses are not supported over the tunnel")
+
+    fwd_headers = _build_forward_headers(base_url)
+
+    budget = deadline - time.monotonic()
+    if budget <= 0:
+        diag.warning("[Comcon] LLM door deadline already exceeded before dial (%s)", path)
+        return _shaped(504, "LLM request deadline exceeded before dial")
+
+    if inflight.cancelled.is_set():
+        diag.info("[Comcon] LLM door: %s cancelled before the dial; not dialing", path)
+        return _cancelled_reply()
+
+    # The dial runs on an inner thread so the TOTAL wall-clock deadline can be
+    # enforced by the waiter even if a trickling endpoint keeps httpx's per-op
+    # read timeout alive. httpx's own timeout=budget is the backstop that lets an
+    # abandoned dial thread unwind and close its connection.
+    holder: dict = {}
+    done = inflight.finished   # set by the dial when it ends, or by a cancel
+    transport = _tracking_transport(_httpx, inflight)
+    client_kwargs = {"transport": transport} if transport is not None else {}
+
+    def _dial() -> None:
+        try:
+            with _httpx.Client(
+                follow_redirects=False,               # SSRF: never chase a 3xx
+                timeout=_httpx.Timeout(budget),
+                **client_kwargs,
+            ) as client:
+                with client.stream(
+                    method=method,
+                    url=url,
+                    headers=fwd_headers,
+                    content=body_bytes,
+                ) as resp:
+                    # Stream + cap so an oversized body is refused without ever
+                    # buffering it whole. iter_bytes() auto-decompresses.
+                    chunks = []
+                    total = 0
+                    too_large = False
+                    for chunk in resp.iter_bytes():
+                        if inflight.cancelled.is_set():
+                            holder["result"] = _cancelled_reply()
+                            return
+                        # F-2: httpx's timeout is PER-OP, so an endpoint that
+                        # trickles >=1 byte inside each read-timeout window keeps
+                        # this daemon dial thread (and its socket) alive long past
+                        # the total deadline the waiter already 504'd on -- up to
+                        # LLM_MAX_CONCURRENCY immortal threads under a slow-loris
+                        # peer. Bail the moment the total deadline passes;
+                        # returning closes the stream + client and unwinds.
+                        if time.monotonic() > deadline:
+                            diag.warning(
+                                "[Comcon] LLM door dial exceeded the total "
+                                "deadline mid-stream for %s -- abandoning the "
+                                "trickling body.", path,
+                            )
+                            holder["result"] = _shaped(
+                                504, "LLM reply exceeded the total deadline mid-stream"
+                            )
+                            return
+                        total += len(chunk)
+                        if total > LLM_MAX_REPLY_BYTES:
+                            too_large = True
+                            break
+                        chunks.append(chunk)
+                    if too_large:
+                        diag.warning(
+                            "[Comcon] LLM door reply exceeded %d-byte cap; refusing.",
+                            LLM_MAX_REPLY_BYTES,
+                        )
+                        holder["result"] = _shaped(502, "local model reply body too large")
+                        return
+                    content = b"".join(chunks)
+                    holder["result"] = {
+                        "status": resp.status_code,
+                        "headers": _sanitize_reply_headers(resp.headers),
+                        "body": base64.b64encode(content).decode("ascii"),
+                    }
+        except Exception as exc:
+            if inflight.cancelled.is_set():
+                # Expected: the cancel shut this socket under the read.
+                diag.info("[Comcon] LLM door dial for %s stopped by a cancel (%s)",
+                          path, type(exc).__name__)
+                holder["result"] = _cancelled_reply()
+            else:
+                diag.warning("[Comcon] LLM door dial error for %s: %s", path, exc)
+                holder["result"] = _shaped(502, "local model dial failed")
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_dial, daemon=True, name="comcon-llm-dial")
+    t.start()
+
+    wait_budget = deadline - time.monotonic()
+    if wait_budget > 0 and done.wait(wait_budget) and inflight.cancelled.is_set():
+        return _cancelled_reply()
+    if wait_budget <= 0 or not done.is_set():
+        diag.warning(
+            "[Comcon] LLM door total deadline (~%.0fs budget) exceeded for %s -- "
+            "returning 504 (dial thread will unwind via httpx timeout).",
+            deadline - _entry_monotonic, path,
+        )
+        return _shaped(504, "LLM request exceeded the total deadline")
+
+    return holder.get("result") or _shaped(502, "LLM door produced no result")

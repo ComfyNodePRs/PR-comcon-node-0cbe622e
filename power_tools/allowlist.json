@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "models": [
+    {
+      "name": "taesd_decoder.safetensors",
+      "url": "https://huggingface.co/madebyollin/taesd/resolve/614f76814bbe30edbe2e627ace1c2234c81a2c0e/taesd_decoder.safetensors",
+      "sha256": "f0fb51dd10d41c26612c070fa0b52ea0215a5ff90792134b4971109dd713c019",
+      "size_bytes": 4895612,
+      "folder_type": "vae"
+    },
+    {
+      "name": "v1-5-pruned-emaonly-fp16.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/stable-diffusion-1.5/resolve/9cfd069101959ca3828bf9c04a4419870832b74f/v1-5-pruned-emaonly-fp16.safetensors",
+      "sha256": "e9476a13728cd75d8279f6ec8bad753a66a1957ca375a1464dc63b37db6e3916",
+      "size_bytes": 2132696762,
+      "folder_type": "checkpoints"
+    },
+    {
+      "name": "DreamShaperXL_Turbo_v2_1.safetensors",
+      "url": "https://huggingface.co/Lykon/dreamshaper-xl-v2-turbo/resolve/f70ad5bce436c640d23fc02cd0a6ccc787280b6e/DreamShaperXL_Turbo_v2_1.safetensors",
+      "sha256": "4496b36d48bfd7cfe4e5dbce3485db567bcefa2bef7238d290dbd45612125083",
+      "size_bytes": 6939220250,
+      "folder_type": "checkpoints"
+    }
+  ]
+}

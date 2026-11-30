@@ -1,0 +1,31 @@
+# FUSE filesystem temporary files
+.fuse_hidden*
+
+# Runtime artifacts — never commit these
+comcon_config.json
+comcon_local.db
+__pycache__/
+*.pyc
+*.pyo
+*.log
+.DS_Store
+Thumbs.db
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Python build / cache
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# NOTE: comcon_config.json + comcon_local.db were never tracked
+# (verified NODE-0 supervisor preflight 2026-05-03). The patterns
+# above keep them ignored if they ever land in this directory again.

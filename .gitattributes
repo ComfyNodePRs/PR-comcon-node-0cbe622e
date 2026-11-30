@@ -1,0 +1,6 @@
+# Normalize line endings for Windows beta testers.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.command text eol=lf
+*.sh text eol=lf
+*.py text eol=lf

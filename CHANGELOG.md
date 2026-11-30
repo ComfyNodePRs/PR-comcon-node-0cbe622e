@@ -1,0 +1,84 @@
+# Changelog
+All notable changes to comcon-node. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [2.3.82] - 2026-11-24
+### Fixed
+- A worker that connects by polling now works out its own name (operating system and GPU) the same way a live-connected worker does, as soon as ComfyUI is ready. Before, it never did, so it could not take jobs or send its node list to Comcon.
+
+## [2.3.81] - 2026-11-24
+### Fixed
+- A worker that connects by polling (transport: poll, or when the websocket-client package is missing) now sends its node list to Comcon, the same way a live-connected worker does. Before, Comcon could not check workflows against it, so they stayed "Unvalidated".
+
+## [2.3.80] - 2026-11-24
+### Changed
+- A running job now shows a live preview of the image in the Comcon job queue while ComfyUI samples it. When ComfyUI was started without previews, comcon-node asks for the cheapest preview kind (latent2rgb) for its own jobs only; a preview setting you chose is kept. The preview frame stays in memory on your machine and is relayed to your own dashboard while the job runs; it is never saved.
+- The next job of a batch starts sooner: the job claim, step progress and result reports reuse one connection to Comcon instead of opening a new one for each.
+
+## [2.3.79] - 2026-11-19
+### Fixed
+- Windows: the Comcon metadata (job details and the workflow) is now added to output PNGs that another program, such as an antivirus scan, briefly held open; before, about 1 in 9 images on a Windows worker was saved without it. A miss that still happens is logged as a warning with its reason.
+
+## [2.3.78] - 2026-11-18
+### Fixed
+- Linux/macOS: when ComfyUI is started through a pipe (for example `start.sh 2>&1 | tee`) and another start takes it over, the old terminal now shows the existing "moved" line, once. A terminal that cannot be proven to be the launch's own gets nothing.
+
+## [2.3.77] - 2026-11-18
+### Changed
+- The README points to the new place of the usage switch: Settings > Privacy.
+- The console line shown when usage data is off now names the switch: Comcon Settings -> Privacy -> "Share usage and diagnostics data".
+- The typed prompt is written into the bound prompt node's own text widget (`text`, `string` or `tags`, subgraphs included), so prompt nodes whose widget is not named `text` (for example Qwen `string`, ACE-Step `tags`) get the prompt. A node whose only text input is a link keeps today's behaviour.
+
+## [2.3.76] - 2026-11-15
+### Fixed
+- A job is no longer started twice when the connection to Comcon drops and comes back while it runs, so the same picture is not made twice.
+- Adding Comcon's details to a saved image can no longer damage the image file.
+- A finished image is listed once, not twice.
+
+## [2.3.75] - 2026-11-13
+### Fixed
+- Checking a large model that is already installed no longer drops the connection to Comcon, so Comi shows "already installed" instead of "the computer stopped responding".
+
+## [2.3.74] - 2026-11-12
+### Added
+- Two starter image models can be downloaded through Comi (SD 1.5 and DreamShaper XL Turbo).
+### Fixed
+- A model kept in an extra ComfyUI model folder (extra_model_paths.yaml) now counts as installed, so it is not downloaded again.
+- After a few automatic restarts, ComfyUI could stop starting on some graphics cards. Comcon no longer passes ComfyUI's own memory setting back to it on a restart.
+
+## [2.3.73] - 2026-11-09
+
+## [2.3.72] - 2026-11-09
+### Changed
+- The uninstaller and the README now point to the files in the scripts folder.
+- Removed six temporary files that 2.3.71 kept so older installs could update safely.
+
+## [2.3.71] - 2026-11-09
+### Changed
+- The uninstaller now works the same on Windows, macOS and Linux, stops the Comcon helper and signs the machine out.
+- The node folder's top level now holds only the files ComfyUI and the installers need.
+
+## [2.3.70] - 2026-11-09
+
+### Fixed
+- A new ComfyUI start no longer stops a program that only reuses the process number of an older ComfyUI; if Comcon cannot tell, the new start ends and the running one is left alone.
+
+## [2.3.69] - 2026-11-09
+### Security
+- ComfyUI-Manager's folders stay unreachable through Comcon on Windows too.
+### Fixed
+- A server address that is not https now says so in the panel instead of "Not logged in".
+- The README now lists exactly what Comcon can reach on your machine.
+
+## [2.3.68] - 2026-11-08
+First public release on GitHub and the Comfy Registry.
+### Added
+- Connects ComfyUI to your Comcon account: queue jobs from the dashboard and your phone, see progress and results.
+- Stop, restart and automatic crash restart from the dashboard.
+- Model downloads from a list shipped with each release, checked by SHA-256.
+### Security
+- Custom nodes and Python packages are never installed by the service.
+- A local language model key is sent only to the address you set.
+- Settings files that hold your sign-in are readable only by your user.
+- The panel frames only the Comcon dashboard, over https.
