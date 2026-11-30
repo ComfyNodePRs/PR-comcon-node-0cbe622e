@@ -10,7 +10,9 @@
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-1e6ff5)
 ![Windows | Linux | macOS](https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20macOS-1e6ff5)
 
-[**Get started**](https://comcon.run) &nbsp;·&nbsp; [Install](#quick-start) &nbsp;·&nbsp; [Docs](https://comcon.run/docs) &nbsp;·&nbsp; [Pricing](https://comcon.run/pricing) &nbsp;·&nbsp; [Support](#support)
+[**Get started**](https://comcon.run) &nbsp;·&nbsp; 14-day free trial, no credit card
+
+[Install](#quick-start) &nbsp;·&nbsp; [Docs](https://comcon.run/docs) &nbsp;·&nbsp; [Pricing](https://comcon.run/pricing) &nbsp;·&nbsp; [Support](#support)
 
 <br>
 
@@ -20,7 +22,7 @@
 
 ## Why Comcon
 
-- 🖥️ **Your GPU, your models.** Jobs run in the ComfyUI on your computer.
+- 🖥️ **Your GPU, your models.** Jobs run in ComfyUI on your computer.
 - 🗂️ **Batches without the busywork.** One workflow, a row for every variation, one click.
 - 🌙 **Work while you are away.** Schedule runs for tonight or every day.
 - 📱 **In your pocket.** Follow progress and browse results from your phone.
@@ -68,7 +70,9 @@ Live status for every connected computer, with Stop and Restart for ComfyUI.
 
 <div align="center">
 
-<img src="assets/phone.webp" alt="Comcon on a phone" width="300">
+<img src="assets/phone.webp" alt="The gallery on a phone" width="300">
+&nbsp;&nbsp;&nbsp;
+<img src="assets/phone-queue.webp" alt="The job queue on a phone with a job running" width="300">
 
 </div>
 
