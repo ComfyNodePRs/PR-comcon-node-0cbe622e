@@ -3,6 +3,11 @@ All notable changes to comcon-node. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [2.3.84] - 2026-11-30
+### Changed
+- A new install gets its own random machine id, stored in the Comcon data folder. Before, it was derived from the hardware, so machines cloned from one image (rented GPU boxes, VM templates) shared it and could not both be used.
+- Existing installs keep their id. Deleting the Comcon data folder now makes the machine appear as a new worker; the old one stays in your list as offline.
+
 ## [2.3.83] - 2026-11-30
 ### Fixed
 - Signing in with email and password works again. Before, the panel answered "Could not reach Comcon server" even though the sign-in had succeeded.

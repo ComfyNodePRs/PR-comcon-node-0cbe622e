@@ -2,14 +2,15 @@
 # Copyright (C) 2026 Comcon contributors
 """Comcon machine identity — machine_id + hardware ID.
 
-machine_id is unique per ComfyUI installation, persisted in the local SQLite
-config table, and survives account switches. On first call we prefer a
-hardware-bound identifier (DMI/wmic/ioreg/machine-id), falling back to a
-random UUID v4 when no hardware ID is available.
+machine_id is the identity of this install's worker, persisted in the local
+SQLite config table (the node's data folder); it survives account switches.
+A new install gets a random UUID v4. It is not read from hardware: machines
+cloned from one image share their hardware ids, and would share one worker.
+Wiping the data folder therefore makes a new worker.
 
-Once stored, the existing machine_id is NEVER overwritten — even if the
-hardware ID changes. The hardware_id is stored alongside for future
-migration tracking.
+Once stored, the existing machine_id is NEVER overwritten (installs made
+before 2.3.84 keep their hardware-bound one). The hardware ID
+(DMI/wmic/ioreg/machine-id) is stored beside it as hardware_id.
 """
 
 from __future__ import annotations
@@ -167,9 +168,9 @@ def _get_hardware_id() -> str:
 def get_machine_id() -> str:
     """Return the machine_id for this installation.
 
-    On first call: prefers hardware-bound ID, falls back to UUID v4.
+    On first call: a random UUID v4.
     Once stored, NEVER changes the existing machine_id.
-    Also stores hardware_id alongside for future migration tracking.
+    Also stores hardware_id alongside (a separate fact, see get_hardware_id).
     """
     with _db_lock:
         conn = _get_conn()
@@ -179,8 +180,7 @@ def get_machine_id() -> str:
             ).fetchone()
             if row:
                 existing_id = row["value"]
-                # If existing ID is a UUID and we can get a hardware ID,
-                # store hardware_id alongside for future migration
+                # A row from before hardware_id existed: store it alongside
                 hw_row = conn.execute(
                     "SELECT value FROM config WHERE key = 'hardware_id'"
                 ).fetchone()
@@ -198,22 +198,8 @@ def get_machine_id() -> str:
                         diag.debug("[Comcon-DB] Could not store hardware_id: %s", exc)
                 return existing_id
 
-            # First call — try hardware ID first, fall back to UUID v4
-            mid = ""
-            try:
-                hw_id = _get_hardware_id()
-                if hw_id:
-                    mid = hw_id
-                    # Do not advertise which id-mode is in force
-                    # (hardware-bound vs UUID) at INFO: debug only.
-                    diag.debug("[Comcon-DB] Generated hardware-bound machine_id")
-            except Exception as exc:
-                diag.debug("[Comcon-DB] Hardware ID detection failed: %s", exc)
-
-            if not mid:
-                mid = str(uuid.uuid4())
-                # id-mode line -> debug (see above).
-                diag.debug("[Comcon-DB] Generated UUID machine_id (no hardware ID available)")
+            # First call: random, never hardware-derived (see the module docstring)
+            mid = str(uuid.uuid4())
 
             with conn:
                 conn.execute(
