@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="assets/logo.svg" alt="Comcon" width="88" height="88">
+<img src="assets/logo.png" alt="Comcon" width="320">
 
-# Comcon
+# Your ComfyUI. Anywhere.
 
-**Run your ComfyUI from anywhere.** Batches, schedules and an AI assistant, on your own GPU.
+**Batches, schedules and an AI assistant for ComfyUI, running on your own GPU.**
 
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-1e6ff5)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-1e6ff5)
