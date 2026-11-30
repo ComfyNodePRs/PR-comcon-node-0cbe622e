@@ -80,13 +80,14 @@ Some features need a paid plan; see [pricing](https://comcon.run/pricing).
 
 ## Quick start
 
-**1. Install the node** (you need a recent ComfyUI, tested on 0.18 and 0.20, and Python 3.10 or newer)
+**1. Install the node** (tested on ComfyUI 0.18 and 0.20; needs Python 3.10 or newer)
 
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/comcon-app/comcon-node.git
+cd comcon-node
 ```
-Then install the dependencies into the Python that runs ComfyUI: on Windows portable double-click `scripts\install.bat`; in a venv or conda environment run `bash scripts/install.sh`. Restart ComfyUI.
+Then install the dependencies into the Python that runs ComfyUI: on Windows portable double-click `scripts\install.bat`; on Linux or macOS, with ComfyUI's venv or conda environment active, run `bash scripts/install.sh`. Restart ComfyUI.
 
 **2. Sign in.** Click the **Comcon** icon in the ComfyUI sidebar.
 
