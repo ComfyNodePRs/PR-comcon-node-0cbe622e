@@ -3,6 +3,15 @@ All notable changes to comcon-node. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [2.3.83] - 2026-11-30
+### Fixed
+- Signing in with email and password works again. Before, the panel answered "Could not reach Comcon server" even though the sign-in had succeeded.
+- A failed sign-in or sign-up now shows its reason in the panel instead of an empty line.
+- After Create Account the panel asks you to check your email and verify, instead of looking signed in.
+- The Comcon icon in the ComfyUI sidebar is placed below Templates on newer ComfyUI too, where it was cut in half together with the Templates icon.
+### Changed
+- The panel uses the same blue as the Comcon website.
+
 ## [2.3.82] - 2026-11-24
 ### Fixed
 - A worker that connects by polling now works out its own name (operating system and GPU) the same way a live-connected worker does, as soon as ComfyUI is ready. Before, it never did, so it could not take jobs or send its node list to Comcon.

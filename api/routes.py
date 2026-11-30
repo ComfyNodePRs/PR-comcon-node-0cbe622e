@@ -1482,7 +1482,7 @@ def register_routes():
             # Decision 4 (Option A): Reuse existing worker_token if this machine is already
             # registered. Only generate a new token on first-time setup (no existing token).
             # Rotating tokens on every login causes fragile reconnect races during backend restarts.
-            existing_worker_token = cfg.get("worker_token", "")
+            existing_worker_token = load_config().get("worker_token", "")
             if not is_placeholder_token(existing_worker_token):
                 unique_worker_token = existing_worker_token
                 diag.info("[Comcon] Reusing existing machine identity token (stable across logins)")
@@ -1566,6 +1566,11 @@ def register_routes():
                 None, _sync_http_post, register_url, payload,
                 {"Content-Type": "application/json", "User-Agent": _COMCON_UA},
             )
+
+            # A new account gets a verification mail and no token: nothing is
+            # stored and no machine is linked until the user verifies and logs in.
+            if resp_data.get("status") == "verify_email_sent":
+                return _aio_web.json_response({"ok": True, "verify_email": True, "email": email})
 
             tier = resp_data.get("tier", "free")
             cloud_token = resp_data.get("cloud_token", "")

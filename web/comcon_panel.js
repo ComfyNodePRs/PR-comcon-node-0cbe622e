@@ -32,13 +32,14 @@ import { isAllowedDashboardFrameUrl, isAllowedDashboardOrigin } from "./dashboar
 // viewBox 0 0 64 64, filled C with pointy chevron tips
 // ---------------------------------------------------------------------------
 
-const BRAND = "#3b82f6";
+const BRAND = "#1e6ff5";
+const BRAND_TEXT = "#4186f6"; // blue text on dark (DESIGN_SYSTEM --brand-text)
 
 // Official Comcon C-mark — exact favicon.svg (steel-blue gradient C)
 const CMARK_SVG_COLORED = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">',
     '<defs><linearGradient id="b" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">',
-    '<stop offset="0%" stop-color="#60a5fa"/><stop offset="100%" stop-color="#3b82f6"/>',
+    '<stop offset="0%" stop-color="#60a5fa"/><stop offset="100%" stop-color="#1e6ff5"/>',
     '</linearGradient></defs>',
     '<path d="M 51.28 54.98 A 30 30 0 1 0 51.28 9.02 L 43.57 18.21 A 18 18 0 1 1 43.57 45.79 Z" fill="url(#b)"/>',
     '</svg>',
@@ -87,6 +88,7 @@ const STATE_REGISTER   = "register";
 const STATE_LOADING    = "loading";
 const STATE_DASHBOARD  = "dashboard";
 const STATE_ERROR      = "error";
+const STATE_VERIFY     = "verify";
 
 let _currentState = null;
 
@@ -201,7 +203,7 @@ function injectStyles() {
         }
         #cc-btn:hover,
         #cc-btn.cc-active {
-            color: ${BRAND};
+            color: ${BRAND_TEXT};
         }
         #cc-btn .cc-icon {
             display: inline-block;
@@ -413,7 +415,7 @@ function injectStyles() {
             margin-top: 8px;
         }
         .cc-auth-link {
-            color: ${BRAND};
+            color: ${BRAND_TEXT};
             background: none;
             border: none;
             cursor: pointer;
@@ -581,7 +583,7 @@ function injectStyles() {
 
 const _LOGO_SVG_SMALL = `<svg width="28" height="28" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
     <defs><linearGradient id="bl" x1="12" y1="8" x2="52" y2="56" gradientUnits="userSpaceOnUse">
-    <stop offset="0%" stop-color="#60a5fa"/><stop offset="100%" stop-color="#3b82f6"/>
+    <stop offset="0%" stop-color="#60a5fa"/><stop offset="100%" stop-color="#1e6ff5"/>
     </linearGradient></defs>
     <path d="M 51.28 54.98 A 30 30 0 1 0 51.28 9.02 L 43.57 18.21 A 18 18 0 1 1 43.57 45.79 Z" fill="url(#bl)"/>
 </svg>`;
@@ -659,6 +661,29 @@ function buildExpiredState() {
     return el;
 }
 
+function buildVerifyEmailState(email) {
+    const el = document.createElement("div");
+    el.className = "cc-auth-panel";
+
+    el.appendChild(_logoRow());
+
+    const h = document.createElement("div");
+    h.className = "cc-auth-headline";
+    h.textContent = "Check your email to verify";
+
+    const body = document.createElement("div");
+    body.className = "cc-auth-body-text";
+    body.textContent = `We sent an email to ${email || "your address"}. Verify it, then log in here to connect this machine.`;
+
+    const btn = document.createElement("button");
+    btn.className = "cc-btn-primary";
+    btn.textContent = "Log In";
+    btn.addEventListener("click", () => showLoginForm("login"));
+
+    el.append(h, body, btn);
+    return el;
+}
+
 function buildLoadingState(text = "Connecting to Comcon…") {
     const el = document.createElement("div");
     el.className = "cc-loading-state";
@@ -687,6 +712,9 @@ function renderOverlayState(nextState, opts = {}) {
             break;
         case STATE_REGISTER:
             _overlayEl.appendChild(buildAuthForm("register", opts && opts.error));
+            break;
+        case STATE_VERIFY:
+            _overlayEl.appendChild(buildVerifyEmailState(opts && opts.email));
             break;
         case STATE_LOADING:
             _overlayEl.appendChild(buildLoadingState(opts && opts.text));
@@ -881,10 +909,6 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
 
     const errorEl = document.createElement("div");
     errorEl.className = "cc-auth-error";
-    if (initialError) {
-        errorEl.textContent = initialError;
-        errorEl.style.display = "block";
-    }
 
     const submitBtn = document.createElement("button");
     submitBtn.className = "cc-auth-btn";
@@ -1023,6 +1047,8 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
 
     // Initialize switch link for the current mode
     setMode(isRegister);
+    // After setMode, which clears the line: a failed sign-in must stay visible.
+    errorEl.textContent = initialError;
 
     // Submit handler
     async function handleSubmit() {
@@ -1068,6 +1094,11 @@ function buildAuthForm(defaultTab = "login", initialError = "") {
                     _isRegister ? STATE_REGISTER : STATE_LOGIN,
                     { error: d.error || d.detail || "Something went wrong. Please try again." }
                 );
+                return;
+            }
+
+            if (_isRegister && d.verify_email) {
+                renderOverlayState(STATE_VERIFY, { email: d.email });
                 return;
             }
 
@@ -1188,6 +1219,20 @@ function buildButton() {
     return btn;
 }
 
+// The element in the vertical bar that holds the Templates button. Newer ComfyUI
+// wraps that button in a horizontal row; a sibling inside the row would make the
+// row twice as wide as the bar (both icons cut off).
+function sidebarSlot(el) {
+    for (let up = 0; up < 3; up++) {
+        const parent = el.parentElement;
+        if (!parent || parent === document.body) break;
+        const style = getComputedStyle(parent);
+        if (!style.display.endsWith("flex") || !(style.flexDirection || "row").startsWith("row")) break;
+        el = parent;
+    }
+    return el;
+}
+
 function tryInjectButton() {
     if (_injected && document.getElementById("cc-btn")) return true;
     _injected = false;
@@ -1205,7 +1250,7 @@ function tryInjectButton() {
         return t.includes("template") && !t.includes("comcon");
     });
     if (templateBtn) {
-        templateBtn.insertAdjacentElement("afterend", btn);
+        sidebarSlot(templateBtn).insertAdjacentElement("afterend", btn);
         _injected = true;
         return true;
     }
