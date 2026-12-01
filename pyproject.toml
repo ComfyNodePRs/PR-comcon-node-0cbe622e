@@ -1,6 +1,6 @@
 [project]
 name = "comcon-node"
-version = "2.3.84"
+version = "2.3.85"
 description = "Run and watch your ComfyUI from the Comcon web dashboard and your phone."
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
@@ -8,10 +8,6 @@ requires-python = ">=3.10"
 dependencies = [
     "websocket-client>=1.6.0",
     "send2trash>=1.8.2",
-]
-
-[project.optional-dependencies]
-full = [
     "httpx>=0.25.0",
 ]
 

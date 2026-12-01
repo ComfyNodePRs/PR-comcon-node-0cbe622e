@@ -3,6 +3,12 @@ All notable changes to comcon-node. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+## [2.3.85] - 2026-12-01
+### Added
+- Comi on your own computer can ask which model is loaded in LM Studio or Ollama and use that one, so it is no longer chosen a second time in Comcon.
+### Changed
+- httpx is now a normal dependency, installed with the node. Comi on a local model needs it.
+
 ## [2.3.84] - 2026-11-30
 ### Changed
 - A new install gets its own random machine id, stored in the Comcon data folder. Before, it was derived from the hardware, so machines cloned from one image (rented GPU boxes, VM templates) shared it and could not both be used.

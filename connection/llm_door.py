@@ -100,7 +100,19 @@ __all__ = [
 # Policy constants
 # ---------------------------------------------------------------------------
 
-# EXACT-match path allowlist. String equality against these three literals is the
+# Answered by the node itself, never forwarded: which models the local model
+# server has loaded right now. GET only.
+LLM_LOADED_PATH = "/llm/loaded"
+LLM_LOADED_DEADLINE_S = 5.0     # the whole answer, over every source asked
+LLM_RECHECK_DEADLINE_S = 2.0    # the re-read right before a guarded forward
+LLM_LOADED_MAX_IDS = 50
+LLM_MODEL_ID_MAX_CHARS = 200
+
+# Frame header of a forward whose model must be loaded at this moment. Read here,
+# never sent on (inbound headers are not copied).
+REQUIRE_LOADED_HEADER = "x-comcon-require-loaded"
+
+# EXACT-match path allowlist. String equality against these literals is the
 # entire path policy: it inherently requires a leading "/" and rejects any suffix
 # (`…completionsX`), query (`?`), fragment (`#`), backslash, CRLF, `//evil/…`,
 # `http://evil/…`, and `/v1/chat/completions/../x`.
@@ -108,7 +120,11 @@ LLM_ALLOWED_PATHS = frozenset({
     "/v1/chat/completions",
     "/v1/models",
     "/v1/completions",
+    LLM_LOADED_PATH,
 })
+
+# Embedding models answer no chat: never offered as the model to use.
+_EMBEDDING_TYPES = frozenset({"embedding", "embeddings"})
 
 # EXACT-match method allowlist. The backend contract only ever sends POST (chat /
 # completions) or GET (/v1/models); anything else on the frame is rejected
@@ -337,13 +353,23 @@ class _Inflight:
         if late:  # cancelled while the dial was connecting
             _shutdown_socket(sock)
 
+    def begin_dial(self) -> threading.Event:
+        """A fresh event for one dial: a forward may dial more than once (the
+        loaded list, then the model). Already set when the cancel came first."""
+        with self._lock:
+            self.finished = threading.Event()
+            if self.cancelled.is_set():
+                self.finished.set()
+            return self.finished
+
     def cancel(self) -> int:
         with self._lock:
             self.cancelled.set()
+            finished = self.finished
             socks = list(self._sockets)
         for sock in socks:
             _shutdown_socket(sock)
-        self.finished.set()
+        finished.set()
         return len(socks)
 
 
@@ -453,19 +479,155 @@ def make_llm_request(method: str, path: str, headers: dict, body_b64: str,
     """
     inflight = begin_llm_request(request_id) or _Inflight()
     try:
-        return _make_llm_request(method, path, headers, body_b64, deadline, inflight)
+        reply = _make_llm_request(method, path, headers, body_b64, deadline, inflight)
+        reply.pop("local_error", None)      # for _read_loaded only; never on the wire
+        return reply
     finally:
         end_llm_request(request_id)
 
 
 def _cancelled_reply() -> dict:
-    return _shaped(499, "LLM request cancelled by the backend")
+    return _no_answer(499, "LLM request cancelled by the backend")
+
+
+def _no_answer(status: int, detail: str) -> dict:
+    """_shaped, marked: this machine's own dial got no answer (not reached, timed
+    out, cancelled), so asking the same address for another path cannot help."""
+    return dict(_shaped(status, detail), local_error=True)
+
+
+# ---------------------------------------------------------------------------
+# Which models are loaded (answered by the node)
+# ---------------------------------------------------------------------------
+
+def _clean_ids(values) -> list:
+    """Model ids are text from another program: short printable strings only."""
+    out: list = []
+    for v in values:
+        if (isinstance(v, str) and 0 < len(v) <= LLM_MODEL_ID_MAX_CHARS
+                and v.isprintable() and v.strip() and v not in out):
+            out.append(v)
+        if len(out) >= LLM_LOADED_MAX_IDS:
+            break
+    return out
+
+
+def _rows(doc, key):
+    """doc[key] as a list of objects, or None when the shape is another one."""
+    rows = doc.get(key) if isinstance(doc, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        return None
+    return rows
+
+
+def _lmstudio_loaded(doc):
+    rows = _rows(doc, "data")
+    if rows is None or not all("state" in r for r in rows):
+        return None
+    return [r.get("id") for r in rows
+            if r.get("state") == "loaded" and r.get("type") not in _EMBEDDING_TYPES]
+
+
+def _ollama_loaded(doc):
+    rows = _rows(doc, "models")
+    if rows is None:
+        return None
+    return [r.get("model") or r.get("name") for r in rows if not _is_bert(r)]
+
+
+def _is_bert(row) -> bool:
+    """Ollama names an embedding model by its family (bert, nomic-bert)."""
+    details = row.get("details")
+    return isinstance(details, dict) and "bert" in str(details.get("family") or "").lower()
+
+
+def _listed(doc):
+    rows = _rows(doc, "data")
+    return None if rows is None else [r.get("id") for r in rows]
+
+
+# Asked in this order; the first answer of the right shape wins. Only the first
+# two say what is LOADED; "other" is a list to choose from.
+_LOADED_SOURCES = (
+    ("lmstudio", "/api/v0/models", _lmstudio_loaded),
+    ("ollama", "/api/ps", _ollama_loaded),
+    ("other", "/v1/models", _listed),
+)
+
+
+def _read_loaded(base_url, deadline, inflight: _Inflight, _httpx):
+    """(server, ids, None), or (None, [], shaped error reply)."""
+    for server, path, parse in _LOADED_SOURCES:
+        reply = _dial_llm("GET", base_url, path, b"", deadline, inflight, _httpx)
+        if reply.get("local_error"):     # not reached, timed out or cancelled: no other path helps
+            return None, [], reply
+        if reply["status"] >= 500:       # this server failed to say: not a reason to ask it another way
+            return None, [], reply
+        if reply["status"] != 200:
+            continue
+        try:
+            ids = parse(json.loads(base64.b64decode(reply["body"])))
+        except ValueError:
+            continue
+        if ids is not None:
+            return server, _clean_ids(ids), None
+    return None, [], _shaped(404, "no model list at this address")
+
+
+def _loaded_reply(base_url, deadline, inflight: _Inflight, _httpx) -> dict:
+    deadline = min(deadline, time.monotonic() + LLM_LOADED_DEADLINE_S)
+    server, ids, error = _read_loaded(base_url, deadline, inflight, _httpx)
+    if error is not None:
+        return error
+    doc = {"server": server, "loaded": ids}
+    if server == "ollama":
+        # Ollama unloads an idle model by itself and loads the asked one by design:
+        # what it has on disk is part of the answer.
+        tags = _dial_llm("GET", base_url, "/api/tags", b"", deadline, inflight, _httpx)
+        try:
+            have = _ollama_loaded(json.loads(base64.b64decode(tags["body"]))) if tags["status"] == 200 else None
+        except ValueError:
+            have = None
+        doc["available"] = _clean_ids(have or [])
+    body = json.dumps(doc).encode("utf-8")
+    return {
+        "status": 200,
+        "headers": {"content-type": "application/json"},
+        "body": base64.b64encode(body).decode("ascii"),
+    }
+
+
+def _requires_loaded(headers) -> bool:
+    if not isinstance(headers, dict):
+        return False
+    return any(isinstance(k, str) and k.lower() == REQUIRE_LOADED_HEADER and v == "1"
+               for k, v in headers.items())
+
+
+def _refuse_unloaded(base_url, body_bytes, deadline, inflight: _Inflight, _httpx):
+    """A 409-shaped reply when the request's model is not loaded now, else None.
+
+    A server may load a model it only has on disk when asked for it; this keeps a
+    forward from doing that on the user's machine. A server that does not state
+    what is loaded ("other") is not second-guessed."""
+    try:
+        doc = json.loads(body_bytes)
+    except (ValueError, TypeError):
+        doc = None
+    model = doc.get("model") if isinstance(doc, dict) else None
+    recheck = min(deadline, time.monotonic() + LLM_RECHECK_DEADLINE_S)
+    server, ids, error = _read_loaded(base_url, recheck, inflight, _httpx)
+    if error is not None:
+        return error
+    if server != "other" and model not in ids:
+        diag.warning("[Comcon] LLM door: model %.80r is not loaded; not sent", model)
+        return _shaped(409, "model not loaded")
+    return None
 
 
 def _make_llm_request(method, path, headers, body_b64, deadline, inflight: _Inflight) -> dict:
-    _entry_monotonic = time.monotonic()
     if deadline is None:
-        deadline = _entry_monotonic + LLM_TOTAL_DEADLINE_S
+        deadline = time.monotonic() + LLM_TOTAL_DEADLINE_S
 
     # --- exact-match path pin (defense-in-depth; the dispatcher checks first) ---
     if not is_llm_path_allowed(path):
@@ -484,15 +646,12 @@ def _make_llm_request(method, path, headers, body_b64, deadline, inflight: _Infl
             "[Comcon] LLM door: httpx unavailable -- refusing (no urllib "
             "fallback: urllib follows redirects, an SSRF fail-open)."
         )
-        return _shaped(502, "httpx backend required for the LLM door")
+        return _shaped(501 if path == LLM_LOADED_PATH else 502,
+                       "httpx backend required for the LLM door")
 
     base_url = _resolve_llm_base_url()
     if base_url is None:
         return _shaped(502, "LOCAL_LLM_BASE_URL is not a valid http/https URL")
-
-    # PLAIN CONCAT only -- never urljoin / never a client base_url. `path` is one
-    # of the exact-match literals (leading "/"), base has no trailing slash.
-    url = base_url + path
 
     # F-1: decode INSIDE a guard. A malformed/incorrectly-padded body_b64 (or a
     # non-str) makes base64.b64decode raise binascii.Error (a ValueError) /
@@ -517,12 +676,31 @@ def _make_llm_request(method, path, headers, body_b64, deadline, inflight: _Infl
         )
         return _shaped(400, "streaming responses are not supported over the tunnel")
 
+    if path == LLM_LOADED_PATH:
+        if method != "GET":
+            return _shaped(405, "Method not allowed")
+        return _loaded_reply(base_url, deadline, inflight, _httpx)
+
+    if _requires_loaded(headers):
+        refusal = _refuse_unloaded(base_url, body_bytes, deadline, inflight, _httpx)
+        if refusal is not None:
+            return refusal
+
+    return _dial_llm(method, base_url, path, body_bytes, deadline, inflight, _httpx)
+
+
+def _dial_llm(method, base_url, path, body_bytes, deadline, inflight: _Inflight, _httpx) -> dict:
+    """One dial of base_url + path, capped, no redirects, inside `deadline`."""
+    _entry_monotonic = time.monotonic()
+    # PLAIN CONCAT only -- never urljoin / never a client base_url. `path` is one
+    # of this module's own literals (leading "/"), base has no trailing slash.
+    url = base_url + path
     fwd_headers = _build_forward_headers(base_url)
 
     budget = deadline - time.monotonic()
     if budget <= 0:
         diag.warning("[Comcon] LLM door deadline already exceeded before dial (%s)", path)
-        return _shaped(504, "LLM request deadline exceeded before dial")
+        return _no_answer(504, "LLM request deadline exceeded before dial")
 
     if inflight.cancelled.is_set():
         diag.info("[Comcon] LLM door: %s cancelled before the dial; not dialing", path)
@@ -533,7 +711,7 @@ def _make_llm_request(method, path, headers, body_b64, deadline, inflight: _Infl
     # read timeout alive. httpx's own timeout=budget is the backstop that lets an
     # abandoned dial thread unwind and close its connection.
     holder: dict = {}
-    done = inflight.finished   # set by the dial when it ends, or by a cancel
+    done = inflight.begin_dial()   # set by the dial when it ends, or by a cancel
     transport = _tracking_transport(_httpx, inflight)
     client_kwargs = {"transport": transport} if transport is not None else {}
 
@@ -572,7 +750,7 @@ def _make_llm_request(method, path, headers, body_b64, deadline, inflight: _Infl
                                 "deadline mid-stream for %s -- abandoning the "
                                 "trickling body.", path,
                             )
-                            holder["result"] = _shaped(
+                            holder["result"] = _no_answer(
                                 504, "LLM reply exceeded the total deadline mid-stream"
                             )
                             return
@@ -602,7 +780,7 @@ def _make_llm_request(method, path, headers, body_b64, deadline, inflight: _Infl
                 holder["result"] = _cancelled_reply()
             else:
                 diag.warning("[Comcon] LLM door dial error for %s: %s", path, exc)
-                holder["result"] = _shaped(502, "local model dial failed")
+                holder["result"] = _no_answer(502, "local model dial failed")
         finally:
             done.set()
 
@@ -618,6 +796,6 @@ def _make_llm_request(method, path, headers, body_b64, deadline, inflight: _Infl
             "returning 504 (dial thread will unwind via httpx timeout).",
             deadline - _entry_monotonic, path,
         )
-        return _shaped(504, "LLM request exceeded the total deadline")
+        return _no_answer(504, "LLM request exceeded the total deadline")
 
-    return holder.get("result") or _shaped(502, "LLM door produced no result")
+    return holder.get("result") or _no_answer(502, "LLM door produced no result")

@@ -82,6 +82,10 @@ Some features need a paid plan; see [pricing](https://comcon.run/pricing).
 
 **1. Install the node** (tested on ComfyUI 0.18 and 0.20; needs Python 3.10 or newer)
 
+**For the git way you need git** (Windows: [git-scm.com](https://git-scm.com/downloads)). On Ubuntu or Debian: `sudo apt install git python3-venv` (`python3-venv` is for ComfyUI's virtual environment).
+
+On Windows portable, `ComfyUI/custom_nodes` is inside the `ComfyUI_windows_portable` folder. The clone makes a `comcon-node` folder there.
+
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/comcon-app/comcon-node.git
@@ -89,9 +93,19 @@ cd comcon-node
 ```
 Then install the dependencies into the Python that runs ComfyUI: on Windows portable double-click `scripts\install.bat`; on Linux or macOS run `bash scripts/install.sh` (it finds ComfyUI's `venv` or `.venv`; for conda, activate the environment first). Restart ComfyUI.
 
-**2. Sign in.** Click the **Comcon** icon in the ComfyUI sidebar.
+On Windows portable the full path is `ComfyUI\custom_nodes\comcon-node\scripts\install.bat`. When it worked, the script says `Done!`. After the restart the ComfyUI log says `[Comcon] Not signed in` until you sign in; that is expected.
 
-**3. Run.** Open [comcon.run](https://comcon.run): your computer is there. Load a workflow into a project and press **Run**.
+**2. Sign in.**
+
+1. Click the Comcon icon in the ComfyUI sidebar.
+2. No account yet? Choose **Create Account**, open the email we send you and verify your address, then **Log In** in the panel. You can also continue with Google or GitHub.
+
+**3. Run.**
+
+1. Open [comcon.run](https://comcon.run): your computer is there and online. That is the sign that everything worked.
+2. Create a project, load a workflow, press **Add row**, type a prompt, then press **Run**.
+
+**ComfyUI on another machine (remote or without a screen):** open its page as `127.0.0.1` through an SSH tunnel, for example `ssh -L 8188:127.0.0.1:8188 user@machine`, then go to `http://127.0.0.1:8188` and sign in there.
 
 ## FAQ
 
