@@ -1,18 +1,28 @@
-# Publishes to the Comfy Registry when the version in pyproject.toml changes on
-# main, or by hand. Runs only in the official repository.
-name: Publish to Comfy Registry
+name: Publish to Comfy registry
 on:
   workflow_dispatch:
   push:
-    branches: [main]
-    paths: [pyproject.toml]
+    branches:
+      - main
+      - master
+    paths:
+      - "pyproject.toml"
+
 permissions:
-  contents: read
+  issues: write
+
 jobs:
-  publish:
-    if: github.repository_owner == 'comcon-app'
+  publish-node:
+    name: Publish Custom Node to registry
     runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'comcon-app' }}
     steps:
-      - uses: Comfy-Org/publish-node-action@7578cdb0c1410f2515e6f9b1443c6859cab94f05 # 1.0.1
+      - name: Check out code
+        uses: actions/checkout@v4
         with:
+          submodules: true
+      - name: Publish Custom Node
+        uses: Comfy-Org/publish-node-action@v1
+        with:
+          ## Add your own personal access token to your Github Repository secrets and reference it here.
           personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
